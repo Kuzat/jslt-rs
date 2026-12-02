@@ -182,8 +182,71 @@ pub enum BoundExpr {
     },
 }
 
-/// A set of object keys.
-pub type KeySet = std::collections::HashSet<String, foldhash::fast::RandomState>;
+/// A set of object keys. Small sets, the usual case, are searched linearly, which is faster
+/// than hashing the key; larger sets use a hash set.
+#[derive(Debug, Clone, Default)]
+pub struct KeySet {
+    keys: Vec<(KeyPrefix, String)>,
+    hashed: Option<std::collections::HashSet<String, foldhash::fast::RandomState>>,
+}
+
+/// The length and first 8 bytes of a key. Keys of at most 8 bytes are equal when their
+/// prefixes are, so most comparisons need no byte-by-byte check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyPrefix(usize, u64);
+
+impl KeyPrefix {
+    fn of(key: &str) -> Self {
+        let bytes = key.as_bytes();
+        let mut head = [0u8; 8];
+        let n = bytes.len().min(8);
+        head[..n].copy_from_slice(&bytes[..n]);
+        KeyPrefix(bytes.len(), u64::from_ne_bytes(head))
+    }
+}
+
+impl KeySet {
+    const LINEAR_MAX: usize = 8;
+
+    pub fn contains(&self, key: &str) -> bool {
+        match &self.hashed {
+            Some(set) => set.contains(key),
+            None => {
+                let prefix = KeyPrefix::of(key);
+                self.keys.iter().any(|(p, k)| *p == prefix && (key.len() <= 8 || k == key))
+            }
+        }
+    }
+
+    pub fn insert(&mut self, key: String) {
+        if self.contains(&key) {
+            return;
+        }
+        if let Some(set) = &mut self.hashed {
+            set.insert(key);
+            return;
+        }
+        self.keys.push((KeyPrefix::of(&key), key));
+        if self.keys.len() > Self::LINEAR_MAX {
+            self.hashed =
+                Some(std::mem::take(&mut self.keys).into_iter().map(|(_, k)| k).collect());
+        }
+    }
+}
+
+impl Extend<String> for KeySet {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
+        iter.into_iter().for_each(|k| self.insert(k));
+    }
+}
+
+impl FromIterator<String> for KeySet {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        let mut set = KeySet::default();
+        set.extend(iter);
+        set
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum BoundObjectEntry {
@@ -1128,6 +1191,22 @@ impl Binder {
                     suggestions: self.env.fun_suggestions(name),
                 })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeySet;
+
+    #[test]
+    fn key_set_finds_keys_below_and_above_the_linear_limit() {
+        for n in [0, 3, KeySet::LINEAR_MAX, KeySet::LINEAR_MAX + 1, 50] {
+            let mut set: KeySet = (0..n).map(|i| format!("k{i}")).collect();
+            set.insert("k0".to_string());
+            assert!((0..n).all(|i| set.contains(&format!("k{i}"))), "{n}");
+            assert!(!set.contains("missing"));
+            assert!(!set.contains("k") && !set.contains("k0\0") && !set.contains(""));
         }
     }
 }

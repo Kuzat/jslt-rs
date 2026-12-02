@@ -192,7 +192,7 @@ impl CompiledProgram {
         input: &JsltValue,
         cfg: Option<EvalConfig>,
     ) -> Result<JsltValue, EngineError> {
-        Ok(apply_value(&self.bound, &self.modules, input.clone(), HashMap::new(), cfg)?)
+        Ok(apply_value(&self.bound, &self.modules, input.clone(), None, cfg)?)
     }
 
     /// Like [`apply_with_variables`](Self::apply_with_variables), on [`JsltValue`]s.
@@ -202,7 +202,7 @@ impl CompiledProgram {
         variables: HashMap<String, JsltValue>,
         cfg: Option<EvalConfig>,
     ) -> Result<JsltValue, EngineError> {
-        Ok(apply_value(&self.bound, &self.modules, input.clone(), variables, cfg)?)
+        Ok(apply_value(&self.bound, &self.modules, input.clone(), Some(variables), cfg)?)
     }
 
     /// Variables the main program uses without declaring them.

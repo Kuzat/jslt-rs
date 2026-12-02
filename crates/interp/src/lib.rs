@@ -130,9 +130,25 @@ struct Evaluator<'p> {
     fallback_id: Option<usize>,
     modules: Modules<'p>,
     // Values for undeclared variables, supplied by the caller.
-    variables: HashMap<String, JsltValue>,
+    variables: Option<HashMap<String, JsltValue>>,
     // Arguments of the builtin calls being evaluated, innermost last.
     arg_stack: Vec<JsltValue>,
+}
+
+thread_local! {
+    /// A frame stack kept between evaluations, so each call does not allocate one.
+    static SPARE_STACK: std::cell::Cell<Vec<Frame>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+impl Drop for Evaluator<'_> {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        // Very deep stacks are not kept.
+        if stack.capacity() <= 1024 {
+            let _ = SPARE_STACK.try_with(|spare| spare.set(stack));
+        }
+    }
 }
 
 impl<'p> Evaluator<'p> {
@@ -152,12 +168,12 @@ impl<'p> Evaluator<'p> {
             cfg,
             steps: 0,
             call_depth: 0,
-            stack: Vec::new(),
+            stack: SPARE_STACK.try_with(|spare| spare.take()).unwrap_or_default(),
             registry,
             builtin_count,
             fallback_id,
             modules: None,
-            variables: HashMap::default(),
+            variables: None,
             arg_stack: Vec::new(),
         }
     }
@@ -184,7 +200,8 @@ impl<'p> Evaluator<'p> {
         self.stack.push(frame);
     }
     fn pop_frame(&mut self) {
-        self.stack.pop();
+        // Drops the frame in place; `pop` would move it out first.
+        self.stack.truncate(self.stack.len().saturating_sub(1));
     }
 
     fn current_frame(&self) -> &Frame {
@@ -249,6 +266,9 @@ impl<'p> Evaluator<'p> {
     /// Evaluates `prog`'s lets into the top frame and leaves its closures in `self.closures`.
     /// Captures are refreshed before each let so a let can call functions that read earlier lets.
     fn eval_top_lets(&mut self, prog: &'p BoundProgram) -> Eval<()> {
+        if prog.lets.is_empty() && prog.functions.is_empty() {
+            return Ok(());
+        }
         let closures = self.build_closures_for(prog)?;
         self.closures = (!closures.is_empty()).then(|| Rc::new(closures));
         for (i, (_name, expr)) in prog.lets.iter().enumerate() {
@@ -327,9 +347,11 @@ impl<'p> Evaluator<'p> {
         self.bump_steps()?;
 
         // Top-Level frame with lets as locals; '.' is input
-        let mut top = Frame { locals: Vec::new(), this_val: input, active_fun: None };
-        top.locals.resize(self.prog.lets.len(), JsltValue::null());
-        self.push_frame(top);
+        let locals = match self.prog.lets.len() {
+            0 => Vec::new(),
+            n => vec![JsltValue::null(); n],
+        };
+        self.push_frame(Frame { locals, this_val: input, active_fun: None });
 
         let prog = self.prog;
         self.eval_top_lets(prog)?;
@@ -386,9 +408,11 @@ impl<'p> Evaluator<'p> {
                 result
             }
             GroupBy { array, key, value, span } => self.eval_group_by(array, key, value, *span),
-            External(name, sp) => self.variables.get(name).cloned().ok_or_else(|| {
-                Box::new(RuntimeError::NoSuchVariable { name: name.clone(), span: *sp })
-            }),
+            External(name, sp) => {
+                self.variables.as_ref().and_then(|v| v.get(name)).cloned().ok_or_else(|| {
+                    Box::new(RuntimeError::NoSuchVariable { name: name.clone(), span: *sp })
+                })
+            }
             Var(ResolvedVar::Local(slot), _) => {
                 let f = self.current_frame();
                 let v = f.locals.get(*slot).cloned().ok_or_else(|| {
@@ -1314,27 +1338,30 @@ pub fn apply_with_variables(
 ) -> Result<Value, RuntimeError> {
     let variables =
         variables.iter().map(|(k, v)| (k.clone(), JsltValue::from_json_ref(v))).collect();
-    apply_value(bound, modules, JsltValue::from_json_ref(input), variables, cfg)
+    apply_value(bound, modules, JsltValue::from_json_ref(input), Some(variables), cfg)
         .map(JsltValue::into_json)
 }
 
 /// Like [`apply_with_variables`], on [`JsltValue`]s, so no JSON conversion is needed.
+/// `None` is the same as no variables.
 pub fn apply_value(
     bound: &BoundProgram,
     modules: &HashMap<String, (BoundProgram, bool)>,
     input: JsltValue,
-    variables: HashMap<String, JsltValue>,
+    variables: Option<HashMap<String, JsltValue>>,
     cfg: Option<EvalConfig>,
 ) -> Result<JsltValue, RuntimeError> {
     let cfg = cfg.unwrap_or_default();
     let mut ev = Evaluator::new(bound, cfg);
-    ev.variables = variables;
+    ev.variables = variables.filter(|v| !v.is_empty());
 
-    let mut runtimes = HashMap::with_capacity(modules.len());
-    for (key, (child, _callable)) in modules {
-        runtimes.insert(key.clone(), ev.init_module_runtime(child, &input).map_err(|e| *e)?);
+    if !modules.is_empty() {
+        let mut runtimes = HashMap::with_capacity(modules.len());
+        for (key, (child, _callable)) in modules {
+            runtimes.insert(key.clone(), ev.init_module_runtime(child, &input).map_err(|e| *e)?);
+        }
+        ev.modules = shared_modules(runtimes);
     }
-    ev.modules = shared_modules(runtimes);
 
     ev.eval_program(input).map_err(|e| *e)
 }

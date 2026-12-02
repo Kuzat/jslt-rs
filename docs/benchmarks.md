@@ -105,14 +105,14 @@ outputs match.
 
 | Workload | Rust (median) | Java (median) | Rust / Java |
 |---|---:|---:|---:|
-| transform | 1.55 ms | 1.20 ms | 1.29× |
-| matcher | 417.48 µs | 310.58 µs | 1.34× |
-| aggregate | 216.70 µs | 222.40 µs | 0.97× |
-| strings | 1.46 ms | 1.59 ms | 0.92× |
-| time | 1.45 ms | 2.81 ms | 0.51× |
-| large_object | 155.55 µs | 165.37 µs | 0.94× |
-| identity | 31 ns | 7 ns | 4.43× |
-| numeric | 2.75 ms | 3.57 ms | 0.77× |
-| fib | 1.33 ms | 1.41 ms | 0.95× |
-| queens | 544.08 ms | 702.91 ms | 0.77× |
-| cdp | 1.34 µs | 800 ns | 1.68× |
+| transform | 1.59 ms | 1.21 ms | 1.31× |
+| matcher | 427.57 µs | 312.03 µs | 1.37× |
+| aggregate | 213.94 µs | 218.61 µs | 0.98× |
+| strings | 1.47 ms | 1.48 ms | 1.00× |
+| time | 1.52 ms | 2.63 ms | 0.58× |
+| large_object | 155.11 µs | 158.65 µs | 0.98× |
+| identity | 19 ns | 8 ns | 2.38× |
+| numeric | 2.73 ms | 3.54 ms | 0.77× |
+| fib | 1.27 ms | 1.26 ms | 1.01× |
+| queens | 537.93 ms | 689.47 ms | 0.78× |
+| cdp | 1.31 µs | 835 ns | 1.56× |

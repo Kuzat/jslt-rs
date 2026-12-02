@@ -92,6 +92,13 @@ struct Closure<'p> {
     captures: Vec<JsltValue>,
 }
 
+/// Closures by function id. `None` when the program defines no functions, so a call to such a
+/// program does not allocate the table.
+type Closures<'p> = Option<Rc<Vec<Option<Closure<'p>>>>>;
+
+/// Runtimes of imported modules by import name. `None` when there are no imports.
+type Modules<'p> = Option<Rc<HashMap<String, ModuleRuntime<'p>>>>;
+
 #[derive(Debug, Clone)]
 struct Frame {
     locals: Vec<JsltValue>, // parameters and potential future locals
@@ -102,16 +109,16 @@ struct Frame {
 #[derive(Debug, Clone)]
 struct ModuleRuntime<'p> {
     top_frame: Frame,
-    closures: Rc<Vec<Option<Closure<'p>>>>,
+    closures: Closures<'p>,
     // Body of the module program (used when the module is imported as a callable)
     body: &'p BoundExpr,
     // Sub-modules imported by this module (preserves hierarchy)
-    sub_modules: Rc<HashMap<String, ModuleRuntime<'p>>>,
+    sub_modules: Modules<'p>,
 }
 
 struct Evaluator<'p> {
     prog: &'p BoundProgram,
-    closures: Rc<Vec<Option<Closure<'p>>>>,
+    closures: Closures<'p>,
     cfg: EvalConfig,
     steps: u64,
     budget_check_at: u64,
@@ -121,7 +128,7 @@ struct Evaluator<'p> {
     builtin_count: usize,
     // Builtin `fallback` is evaluated lazily, like the Java macro.
     fallback_id: Option<usize>,
-    modules: Rc<HashMap<String, ModuleRuntime<'p>>>,
+    modules: Modules<'p>,
     // Values for undeclared variables, supplied by the caller.
     variables: HashMap<String, JsltValue>,
     // Arguments of the builtin calls being evaluated, innermost last.
@@ -133,11 +140,14 @@ impl<'p> Evaluator<'p> {
         // ids 0..builtin_count must match binding seeding
         let registry = Registry::shared();
         let builtin_count = prog.builtin_count;
-        let fallback_id = registry.get_id("fallback").filter(|id| *id < builtin_count);
+        static FALLBACK_ID: OnceLock<Option<usize>> = OnceLock::new();
+        let fallback_id = FALLBACK_ID
+            .get_or_init(|| registry.get_id("fallback"))
+            .filter(|id| *id < builtin_count);
 
         Self {
             prog,
-            closures: Rc::default(),
+            closures: None,
             budget_check_at: cfg.budget_check_at.unwrap_or(u64::MAX),
             cfg,
             steps: 0,
@@ -146,7 +156,7 @@ impl<'p> Evaluator<'p> {
             registry,
             builtin_count,
             fallback_id,
-            modules: Rc::default(),
+            modules: None,
             variables: HashMap::default(),
             arg_stack: Vec::new(),
         }
@@ -221,7 +231,7 @@ impl<'p> Evaluator<'p> {
 
         // Module lets run in the module's own function and import context.
         let saved_closures = std::mem::take(&mut self.closures);
-        let saved_modules = std::mem::replace(&mut self.modules, Rc::new(sub_modules));
+        let saved_modules = std::mem::replace(&mut self.modules, shared_modules(sub_modules));
         let result = self.eval_top_lets(child);
         let closures = std::mem::replace(&mut self.closures, saved_closures);
         let sub_modules = std::mem::replace(&mut self.modules, saved_modules);
@@ -239,7 +249,8 @@ impl<'p> Evaluator<'p> {
     /// Evaluates `prog`'s lets into the top frame and leaves its closures in `self.closures`.
     /// Captures are refreshed before each let so a let can call functions that read earlier lets.
     fn eval_top_lets(&mut self, prog: &'p BoundProgram) -> Eval<()> {
-        self.closures = Rc::new(self.build_closures_for(prog)?);
+        let closures = self.build_closures_for(prog)?;
+        self.closures = (!closures.is_empty()).then(|| Rc::new(closures));
         for (i, (_name, expr)) in prog.lets.iter().enumerate() {
             if i > 0 {
                 self.refresh_captures()?;
@@ -256,7 +267,8 @@ impl<'p> Evaluator<'p> {
     /// Re-reads every closure's captured values from the stack.
     fn refresh_captures(&mut self) -> Eval<()> {
         let mut closures = std::mem::take(&mut self.closures);
-        let result = Rc::make_mut(&mut closures).iter_mut().flatten().try_for_each(|c| {
+        let all = closures.as_mut().into_iter().flat_map(|c| Rc::make_mut(c).iter_mut());
+        let result = all.flatten().try_for_each(|c| {
             for (val, cap) in c.captures.iter_mut().zip(&c.fun.captures) {
                 *val = self.lookup_captures_from_stack(*cap)?;
             }
@@ -281,8 +293,10 @@ impl<'p> Evaluator<'p> {
 
     // Pre-size closure slots so ids index directly.
     fn closure_slots(functions: &[BoundFunction]) -> Vec<Option<Closure<'p>>> {
-        let max_id = functions.iter().map(|f| f.id.0).max().unwrap_or(0);
-        vec![None; max_id + 1]
+        match functions.iter().map(|f| f.id.0).max() {
+            Some(max_id) => vec![None; max_id + 1],
+            None => Vec::new(),
+        }
     }
 
     fn lookup_captures_from_stack(&self, cap: CaptureSpec) -> Eval<JsltValue> {
@@ -306,10 +320,10 @@ impl<'p> Evaluator<'p> {
     }
 
     fn closure(&self, id: &FunctionId) -> Option<&Closure<'p>> {
-        self.closures.get(id.0).and_then(|c| c.as_ref())
+        self.closures.as_ref()?.get(id.0)?.as_ref()
     }
 
-    fn eval_program(mut self, input: JsltValue) -> Eval<JsltValue> {
+    fn eval_program(&mut self, input: JsltValue) -> Eval<JsltValue> {
         self.bump_steps()?;
 
         // Top-Level frame with lets as locals; '.' is input
@@ -923,13 +937,13 @@ impl<'p> Evaluator<'p> {
     ) -> Eval<JsltValue> {
         // 1) find module runtime and clone needed parts to avoid borrowing issues
         let (mr_top, mr_closures, mr_submods, target_fun) = {
-            let mr = self.modules.get(module_key).ok_or_else(|| {
+            let mr = self.modules.as_ref().and_then(|m| m.get(module_key)).ok_or_else(|| {
                 RuntimeError::Internal(format!("missing ModuleRuntime for module `{}`", module_key))
             })?;
             let target = mr
                 .closures
-                .get(target_id.0)
-                .and_then(|c| c.as_ref())
+                .as_ref()
+                .and_then(|c| c.get(target_id.0)?.as_ref())
                 .ok_or(RuntimeError::UnknownFunction(*target_id))?
                 .fun;
             (mr.top_frame.clone(), mr.closures.clone(), mr.sub_modules.clone(), target)
@@ -994,7 +1008,7 @@ impl<'p> Evaluator<'p> {
     ) -> Eval<JsltValue> {
         // 1) find module runtime and clone needed parts to avoid borrowing issues
         let (mut mr_top, mr_closures, mr_submods, fun_body) = {
-            let mr = self.modules.get(module_key).ok_or_else(|| {
+            let mr = self.modules.as_ref().and_then(|m| m.get(module_key)).ok_or_else(|| {
                 RuntimeError::Internal(format!("missing ModuleRuntime for module `{}`", module_key))
             })?;
             (mr.top_frame.clone(), mr.closures.clone(), mr.sub_modules.clone(), mr.body)
@@ -1257,7 +1271,7 @@ pub fn apply(
     cfg: Option<EvalConfig>,
 ) -> Result<Value, RuntimeError> {
     let cfg = cfg.unwrap_or_default();
-    let ev = Evaluator::new(bound, cfg);
+    let mut ev = Evaluator::new(bound, cfg);
     ev.eval_program(JsltValue::from_json_ref(input)).map(JsltValue::into_json).map_err(|e| *e)
 }
 
@@ -1301,9 +1315,13 @@ pub fn apply_value(
     for (key, (child, _callable)) in modules {
         runtimes.insert(key.clone(), ev.init_module_runtime(child, &input).map_err(|e| *e)?);
     }
-    ev.modules = Rc::new(runtimes);
+    ev.modules = shared_modules(runtimes);
 
     ev.eval_program(input).map_err(|e| *e)
+}
+
+fn shared_modules(modules: HashMap<String, ModuleRuntime<'_>>) -> Modules<'_> {
+    (!modules.is_empty()).then(|| Rc::new(modules))
 }
 
 fn map_stdlib_error(err: stdlib::StdlibError, fname: &str, span: Span) -> RuntimeError {

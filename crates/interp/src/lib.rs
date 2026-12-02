@@ -1154,7 +1154,14 @@ impl<'p> Evaluator<'p> {
     }
 
     fn eval_object_literal(&mut self, entries: &[BoundObjectEntry]) -> Eval<JsltValue> {
-        let mut obj = value::map_with_capacity(entries.len());
+        let mut capacity = entries.len();
+        if let Some(BoundObjectEntry::Wildcard { path, .. }) = entries.last() {
+            if let (true, JsltValue::Object(m)) = (path.is_empty(), &self.current_frame().this_val)
+            {
+                capacity += m.len();
+            }
+        }
+        let mut obj = value::map_with_capacity(capacity);
         let has_dynamic_keys =
             entries.iter().any(|e| matches!(e, BoundObjectEntry::Pair { dynamic: true, .. }));
         // A matcher's keys are unique unless a dynamic key or another matcher can repeat them.
@@ -1196,19 +1203,31 @@ impl<'p> Evaluator<'p> {
                     }
                     if let Some(JsltValue::Object(m)) = source {
                         obj.reserve(m.len());
+                        // `* : .` copies values as they are.
+                        let copy = matches!(
+                            value,
+                            BoundExpr::This(_) | BoundExpr::Var(ResolvedVar::This, _)
+                        );
                         for (k, v) in m.iter() {
-                            if skip_keys.contains(&**k) {
+                            if skip_keys.contains(k) {
                                 continue;
                             }
-                            self.current_frame_mut().this_val = v.clone();
-                            let mapped = self.eval_expr(value)?;
+                            let mapped = if copy {
+                                self.bump_steps()?;
+                                v.clone()
+                            } else {
+                                self.current_frame_mut().this_val = v.clone();
+                                self.eval_expr(value)?
+                            };
                             if matcher_keys_unique {
                                 obj.insert_unique(k.clone(), mapped);
                             } else {
                                 obj.insert(k.clone(), mapped);
                             }
                         }
-                        self.current_frame_mut().this_val = this.clone();
+                        if !copy {
+                            self.current_frame_mut().this_val = this.clone();
+                        }
                     }
                 }
             }
